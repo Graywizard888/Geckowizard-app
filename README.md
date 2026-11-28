@@ -2,7 +2,7 @@
 
 <img src="ic_launcher-playstore.png" alt="Geckowizard app icon" width="128" height="128">
 
-# 🌐 Geckowizard
+# Geckowizard
 
 **A fast, private Android browser built on GeckoView, with Material 3 Expressive.**
 
