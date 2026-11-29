@@ -203,8 +203,8 @@ fetch_pgo_profile() {
 
 tune_supported() {
   local clang
-  clang=$(find "$HOME/.mozbuild" -type f -path '*clang/bin/clang' 2>/dev/null | head -1)
-  if [[ -z "$clang" ]]; then
+  clang="$HOME/.mozbuild/clang/bin/clang"   # may be a symlink to clang-NN, so test with -x
+  if [[ ! -x "$clang" ]]; then
     warn "Bootstrapped clang not found; cannot verify -mtune=$GV_TUNE_CPU, skipping it."; return 1
   fi
   if "$clang" --target=aarch64-linux-android29 "-mtune=$GV_TUNE_CPU" -fsyntax-only -x c /dev/null 2>/dev/null; then
@@ -222,8 +222,8 @@ ensure_matching_rust() {
   LTO_CROSS_OK=1
   [[ "$GV_LTO" == "off" ]] && return 0
   local clang clang_major rust_major
-  clang=$(find "$HOME/.mozbuild" -type f -path '*clang/bin/clang' 2>/dev/null | head -1)
-  if [[ -z "$clang" ]]; then warn "Bootstrapped clang not found; cannot compare LLVM versions."; return 0; fi
+  clang="$HOME/.mozbuild/clang/bin/clang"   # may be a symlink to clang-NN, so test with -x
+  if [[ ! -x "$clang" ]]; then warn "Bootstrapped clang not found; cannot compare LLVM versions."; return 0; fi
   clang_major=$("$clang" --version | llvm_major)
   rust_major=$(rustc -vV | llvm_major)
   echo "clang LLVM ${clang_major}, rustc LLVM ${rust_major}"
