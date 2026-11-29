@@ -22,6 +22,10 @@ python3 inspect-aar.py ~/geckoview-out/maven/.../geckoview.aar --compare officia
 Options are environment variables: `GV_VERSION`, `GV_WORKDIR`, `GV_OUT`, `GV_LTO` (`thin`, `full`,
 `off`), `GV_PGO` (`1` or `0`), `GV_STAGE` (`all`, `fetch`, `build`).
 
+Optional compiler tuning, all off by default (Mozilla's own settings are kept): `GV_CXX_OPT`
+(`O2`, `O3`, `Os`), `GV_RUST_OPT` (`2`, `3`, `s`) and `GV_TUNE_CPU` (for example `cortex-x3`;
+scheduling only, never raises the minimum CPU, and skipped if clang rejects it).
+
 ## Trims
 
 - Removed: tests, WebDriver, GeckoView Lite (no Glean), background tasks, legacy profile creation,

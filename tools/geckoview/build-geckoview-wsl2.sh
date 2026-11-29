@@ -9,6 +9,10 @@
 #          GV_OUT      where the Maven repo is copied  (default ~/geckoview-out)
 #          GV_LTO      thin | full | off               (default thin; full needs lots of RAM)
 #          GV_PGO      1 | 0                           (default 1: use Mozilla's own PGO profile)
+#          GV_CXX_OPT  O2 | O3 | Os                    (default: Mozilla's -O2; O3 grows the engine)
+#          GV_RUST_OPT 2 | 3 | s                       (default: Mozilla's 2; codegen-units=1 is already set)
+#          GV_TUNE_CPU e.g. cortex-x3                  (default off; -mtune only, never -march, so every
+#                                                       arm64 phone still runs the build)
 #
 # Recommended C:\Users\<you>\.wslconfig before the first run (then `wsl --shutdown`):
 #   [wsl2]
@@ -38,6 +42,9 @@ GV_VERSION="${GV_VERSION:-160.0}"
 GV_WORKDIR="${GV_WORKDIR:-$HOME/geckoview-build}"
 GV_OUT="${GV_OUT:-$HOME/geckoview-out}"
 GV_LTO="${GV_LTO:-thin}"
+GV_CXX_OPT="${GV_CXX_OPT:-}"      # C++ optimisation level: O2 | O3 | Os   (empty = Mozilla's default, -O2)
+GV_RUST_OPT="${GV_RUST_OPT:-}"    # Rust opt-level: 2 | 3 | s               (empty = Mozilla's default, 2)
+GV_TUNE_CPU="${GV_TUNE_CPU:-}"    # scheduling-only tuning for C/C++, e.g. cortex-x3 (empty = off)
 GV_PGO="${GV_PGO:-1}"      # 1 = use Mozilla's published PGO profile for this release (needs LTO)
 GV_STAGE="${GV_STAGE:-all}"
 MIN_FREE_GB=70
@@ -182,6 +189,24 @@ fetch_pgo_profile() {
   fi
 }
 
+tune_supported() {
+  local clang
+  clang=$(find "$HOME/.mozbuild" -type f -path '*clang/bin/clang' 2>/dev/null | head -1)
+  if [[ -z "$clang" ]]; then
+    warn "Bootstrapped clang not found; cannot verify -mtune=$GV_TUNE_CPU, skipping it."; return 1
+  fi
+  if "$clang" --target=aarch64-linux-android29 "-mtune=$GV_TUNE_CPU" -fsyntax-only -x c /dev/null 2>/dev/null; then
+    return 0
+  fi
+  warn "clang rejects -mtune=$GV_TUNE_CPU for arm64; skipping it."; return 1
+}
+
+validate_tuning() {
+  case "$GV_CXX_OPT" in ""|O2|O3|Os) ;; *) die "GV_CXX_OPT must be O2, O3 or Os." ;; esac
+  case "$GV_RUST_OPT" in ""|2|3|s) ;; *) die "GV_RUST_OPT must be 2, 3 or s." ;; esac
+  [[ -z "$GV_TUNE_CPU" || "$GV_TUNE_CPU" =~ ^[a-z0-9.-]+$ ]] || die "GV_TUNE_CPU has odd characters."
+}
+
 write_mozconfig() {
   log "Writing mozconfig"
   local lto_line=""
@@ -202,9 +227,16 @@ write_mozconfig() {
       echo "ac_add_options --with-pgo-profile-path=$PGO_DIR/merged.profdata"
       echo "ac_add_options --with-pgo-jarlog=$PGO_DIR/en-US.log"
     fi
+    [[ -n "$GV_CXX_OPT" ]]  && echo "ac_add_options --enable-optimize=-${GV_CXX_OPT}"
+    [[ -n "$GV_RUST_OPT" ]] && echo "export RUSTC_OPT_LEVEL=${GV_RUST_OPT}"
+    if [[ -n "$GV_TUNE_CPU" ]] && tune_supported; then
+      echo "export CFLAGS=\"\${CFLAGS:-} -mtune=${GV_TUNE_CPU}\""
+      echo "export CXXFLAGS=\"\${CXXFLAGS:-} -mtune=${GV_TUNE_CPU}\""
+    fi
     local f
     for f in "${ESSENTIAL_FLAGS[@]}"; do echo "ac_add_options $f"; done
     for f in "${PERF_FLAGS[@]}" "${TRIM_FLAGS[@]}"; do
+      [[ "$f" == "--enable-optimize" && -n "$GV_CXX_OPT" ]] && continue
       if flag_exists "$f"; then
         echo "ac_add_options $f"
       else
@@ -290,6 +322,7 @@ main() {
   SRC="$GV_WORKDIR/firefox-${GV_VERSION}"
   [[ -d "$SRC" ]] || die "Source not found at $SRC. Run without GV_STAGE=build first."
   fetch_pgo_profile
+  validate_tuning
   write_mozconfig
   build_geckoview
   collect_output
