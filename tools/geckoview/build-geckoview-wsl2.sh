@@ -327,9 +327,15 @@ prune_omni() {
   [[ -f "$SCRIPT_DIR/prune-omni.py" ]] || die "prune-omni.py must sit next to this script."
   local args=() r
   for r in "${PRUNE_OMNI[@]}"; do args+=(--drop "$r"); done
-  [[ -f "$omni.orig" ]] || cp "$omni" "$omni.orig"        # always prune from the pristine copy
-  ( cd "$SRC" && ./mach python "$SCRIPT_DIR/prune-omni.py" "$omni.orig" "$omni.new" "${args[@]}" )
-  mv -f "$omni.new" "$omni"
+  # Keep the pristine copy and the output OUTSIDE assets/: everything in that folder is packaged
+  # into the AAR (run 6 shipped a second, unpruned omni.ja.orig and grew by 10 MB).
+  local keep="$SRC/obj-geckoview-arm64/omni-prune"
+  mkdir -p "$keep"
+  # The staged omni.ja is rewritten by every stage-package run, so take the pristine copy now.
+  cp -f "$omni" "$keep/omni.orig.ja"
+  ( cd "$SRC" && ./mach python "$SCRIPT_DIR/prune-omni.py" "$keep/omni.orig.ja" "$keep/omni.new.ja" "${args[@]}" )
+  mv -f "$keep/omni.new.ja" "$omni"
+  rm -f "$omni.orig" "$omni.new"
 }
 
 build_geckoview() {
