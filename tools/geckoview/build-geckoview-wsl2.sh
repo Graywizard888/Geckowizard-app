@@ -10,6 +10,8 @@
 #          GV_LTO      thin | full | off               (default thin; full needs lots of RAM)
 #          GV_SCCACHE  1 | 0                           (default 0; CI sets 1. Mozilla says sccache and PGO
 #                                                       do not mix, so 1 forces GV_PGO=0)
+#          GV_RUST_VERSION  rust toolchain to switch to when the default rustc's LLVM does not match clang's
+#                                                       (cross-language LTO needs a match; default 1.97.0 = LLVM 22)
 #          GV_PGO      1 | 0                           (default 1: use Mozilla's own PGO profile)
 #          GV_CXX_OPT  O2 | O3 | Os                    (default: Mozilla's -O2; O3 grows the engine)
 #          GV_RUST_OPT 2 | 3 | s                       (default: Mozilla's 2; codegen-units=1 is already set)
@@ -47,6 +49,7 @@ GV_LTO="${GV_LTO:-thin}"
 GV_CXX_OPT="${GV_CXX_OPT:-}"      # C++ optimisation level: O2 | O3 | Os   (empty = Mozilla's default, -O2)
 GV_RUST_OPT="${GV_RUST_OPT:-}"    # Rust opt-level: 2 | 3 | s               (empty = Mozilla's default, 2)
 GV_TUNE_CPU="${GV_TUNE_CPU:-}"    # scheduling-only tuning for C/C++, e.g. cortex-x3 (empty = off)
+GV_RUST_VERSION="${GV_RUST_VERSION:-1.97.0}"   # Rust used only if the default rustc's LLVM differs from clang's
 GV_PGO="${GV_PGO:-1}"      # 1 = use Mozilla's published PGO profile for this release (needs LTO)
 GV_STAGE="${GV_STAGE:-all}"
 GV_SCCACHE="${GV_SCCACHE:-0}"     # 1 = use sccache (needed for resumable CI builds; turns PGO off)
@@ -210,6 +213,34 @@ tune_supported() {
   warn "clang rejects -mtune=$GV_TUNE_CPU for arm64; skipping it."; return 1
 }
 
+llvm_major() { sed -n 's/.*\(LLVM version:\|clang version\) \([0-9]\+\).*/\2/p' | head -1; }
+
+# Cross-language LTO needs rustc and clang to use the same LLVM major version. rustup's newest
+# stable (or the one preinstalled on CI images) can be a major ahead of Mozilla's clang, which
+# fails at the final libxul link with "Not an int attribute (Producer ... Reader ...)".
+ensure_matching_rust() {
+  LTO_CROSS_OK=1
+  [[ "$GV_LTO" == "off" ]] && return 0
+  local clang clang_major rust_major
+  clang=$(find "$HOME/.mozbuild" -type f -path '*clang/bin/clang' 2>/dev/null | head -1)
+  if [[ -z "$clang" ]]; then warn "Bootstrapped clang not found; cannot compare LLVM versions."; return 0; fi
+  clang_major=$("$clang" --version | llvm_major)
+  rust_major=$(rustc -vV | llvm_major)
+  echo "clang LLVM ${clang_major}, rustc LLVM ${rust_major}"
+  [[ "$clang_major" == "$rust_major" ]] && return 0
+
+  log "Rust LLVM ${rust_major} does not match clang LLVM ${clang_major}; installing Rust ${GV_RUST_VERSION}"
+  if rustup toolchain install "$GV_RUST_VERSION" --profile minimal --no-self-update \
+       -t aarch64-linux-android -t x86_64-unknown-linux-gnu; then
+    export RUSTUP_TOOLCHAIN="$GV_RUST_VERSION"
+    rust_major=$(rustc -vV | llvm_major)
+    echo "now rustc LLVM ${rust_major}"
+    [[ "$clang_major" == "$rust_major" ]] && return 0
+  fi
+  warn "Could not get a matching Rust; building with LTO but without cross-language LTO."
+  LTO_CROSS_OK=0
+}
+
 find_sccache() {
   local p
   for p in "$HOME/.mozbuild/sccache/sccache" "$(command -v sccache || true)"; do
@@ -226,10 +257,11 @@ validate_tuning() {
 
 write_mozconfig() {
   log "Writing mozconfig"
-  local lto_line=""
+  local lto_line="" cross="cross,"
+  [[ "${LTO_CROSS_OK:-1}" == "1" ]] || cross=""
   case "$GV_LTO" in
-    thin) lto_line="ac_add_options --enable-lto=cross,thin" ;;
-    full) lto_line="ac_add_options --enable-lto=cross,full" ;;
+    thin) lto_line="ac_add_options --enable-lto=${cross}thin" ;;
+    full) lto_line="ac_add_options --enable-lto=${cross}full" ;;
     off)  lto_line="" ;;
     *) die "GV_LTO must be thin, full or off." ;;
   esac
@@ -240,7 +272,7 @@ write_mozconfig() {
     echo "mk_add_options MOZ_MAKE_FLAGS=-j${JOBS}"
     [[ -n "$lto_line" ]] && echo "$lto_line"
     if [[ -n "${PGO_DIR:-}" ]]; then
-      echo "ac_add_options --enable-profile-use=cross"
+      if [[ "${LTO_CROSS_OK:-1}" == "1" ]]; then echo "ac_add_options --enable-profile-use=cross"; else echo "ac_add_options --enable-profile-use"; fi
       echo "ac_add_options --with-pgo-profile-path=$PGO_DIR/merged.profdata"
       echo "ac_add_options --with-pgo-jarlog=$PGO_DIR/en-US.log"
     fi
@@ -347,6 +379,7 @@ main() {
   SRC="$GV_WORKDIR/firefox-${GV_VERSION}"
   [[ -d "$SRC" ]] || die "Source not found at $SRC. Run without GV_STAGE=build first."
   validate_tuning
+  ensure_matching_rust
   if [[ "$GV_SCCACHE" == "1" && "$GV_PGO" == "1" ]]; then
     warn "sccache and PGO do not mix (Mozilla's own build config forbids it); turning PGO off."
     GV_PGO=0
