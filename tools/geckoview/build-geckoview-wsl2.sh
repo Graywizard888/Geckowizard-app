@@ -72,10 +72,17 @@ TRIM_FLAGS=(
 # ---- omni.ja pruning (found with inspect-aar.py on the official 160 AAR) ----------------
 # Regexes matched against paths inside omni.ja; comment a line out to keep that part.
 # Sizes are unpacked, measured on the official 160 AAR. Every line except hyphenation is a
-# feature trade-off, so only hyphenation is on by default.
+# feature trade-off; only hyphenation and the desktop-only pages below are on by default.
 GV_KEEP_HYPH="${GV_KEEP_HYPH:-en_US en_GB}"   # hyphenation dictionaries to keep
 PRUNE_OMNI=(
   "^hyphenation/hyph_(?!($(echo "$GV_KEEP_HYPH" | tr ' ' '|'))\\.)"   # ~2.6 MB, other-language hyphenation
+  # Desktop-only pages and dialogs; Android never opens them (about:certificate, about:processes,
+  # about:telemetry and its chart library, about:license, the print-preview dialog). ~1.7 MB.
+  "^chrome/toolkit/content/global/certviewer/|^moz-src/toolkit/components/certviewer/|^localization/en-US/toolkit/about/certviewer\\.ftl"
+  "^chrome/toolkit/content/global/(aboutProcesses|aboutTelemetry)\\.|^localization/en-US/toolkit/about/(aboutProcesses|aboutTelemetry)\\.ftl"
+  "^chrome/toolkit/content/global/third_party/d3/"
+  "^chrome/toolkit/content/global/license\\.html"
+  "^chrome/toolkit/content/global/(print|printPreview|printPagination|printPreviewPagination|printUtils)[A-Za-z]*\\.(js|css|html)"
   # "^chrome/devtools/"                      # ~5.9 MB, DevTools server; breaks USB remote debugging
   # "^chrome/pdfjs/|^modules/pdfjs"          # ~5.2 MB, PDF viewer; PDFs then download instead
   # "^modules/translations/"                 # ~1.8 MB, on-device page translation
@@ -169,11 +176,16 @@ flag_exists() {
 }
 
 fetch_pgo_profile() {
-  PGO_DIR=""
-  if [[ "$GV_PGO" != "1" || "$GV_LTO" == "off" ]]; then
-    echo "PGO disabled (GV_PGO=$GV_PGO, GV_LTO=$GV_LTO)"; return 0
+  # PGO_DIR is set whenever the profile archive is available. PGO_USE says whether the compiler
+  # profile (merged.profdata) is applied. The jarlog (en-US.log) is used either way: it makes the
+  # packager lay omni.ja out in start-up order (the "preload" layout), which is independent of PGO.
+  PGO_DIR=""; PGO_USE=0
+  [[ "$GV_PGO" == "1" && "$GV_LTO" != "off" ]] && PGO_USE=1
+  if [[ "$PGO_USE" == "1" ]]; then
+    log "Fetching Mozilla's PGO profile for ${GV_VERSION}"
+  else
+    log "Fetching the start-up jarlog for ${GV_VERSION} (PGO itself is off)"
   fi
-  log "Fetching Mozilla's PGO profile for ${GV_VERSION}"
   local tc="https://firefox-ci-tc.services.mozilla.com/api"
   local tag="FIREFOX_${GV_VERSION//./_}_RELEASE"
   local dir="$GV_WORKDIR/pgo-${GV_VERSION}" rev tid
@@ -182,22 +194,22 @@ fetch_pgo_profile() {
   fi
   if ! rev=$(curl -fsSL --retry 3 "https://hg-edge.mozilla.org/releases/mozilla-release/json-rev/$tag" \
               | python3 -c 'import sys,json; print(json.load(sys.stdin)["node"])'); then
-    warn "Could not resolve $tag to a revision; building without PGO."; return 0
+    warn "Could not resolve $tag to a revision; building without PGO or the start-up jarlog."; PGO_USE=0; return 0
   fi
   if ! tid=$(curl -fsSL --retry 3 "$tc/index/v1/task/gecko.v2.mozilla-release.revision.${rev}.mobile.android-aarch64-profile" \
               | python3 -c 'import sys,json; print(json.load(sys.stdin)["taskId"])'); then
-    warn "No published arm64 profile for revision $rev; building without PGO."; return 0
+    warn "No published arm64 profile for revision $rev; building without PGO or the start-up jarlog."; PGO_USE=0; return 0
   fi
   mkdir -p "$dir"
   if ! curl -fsSL --retry 3 -o "$dir/profdata.tar.xz" "$tc/queue/v1/task/$tid/artifacts/public/build/profdata.tar.xz"; then
-    warn "Profile download failed; building without PGO."; return 0
+    warn "Profile download failed; building without PGO or the start-up jarlog."; PGO_USE=0; return 0
   fi
   sha256sum "$dir/profdata.tar.xz"
   tar -xJf "$dir/profdata.tar.xz" -C "$dir"
   if [[ -s "$dir/merged.profdata" && -s "$dir/en-US.log" ]]; then
-    PGO_DIR="$dir"; echo "PGO profile ready: $dir"
+    PGO_DIR="$dir"; echo "profile archive ready: $dir"
   else
-    warn "Profile archive did not contain merged.profdata and en-US.log; building without PGO."
+    warn "Profile archive did not contain merged.profdata and en-US.log; building without PGO."; PGO_USE=0
   fi
 }
 
@@ -272,9 +284,11 @@ write_mozconfig() {
     echo "mk_add_options MOZ_MAKE_FLAGS=-j${JOBS}"
     [[ -n "$lto_line" ]] && echo "$lto_line"
     if [[ -n "${PGO_DIR:-}" ]]; then
-      if [[ "${LTO_CROSS_OK:-1}" == "1" ]]; then echo "ac_add_options --enable-profile-use=cross"; else echo "ac_add_options --enable-profile-use"; fi
-      echo "ac_add_options --with-pgo-profile-path=$PGO_DIR/merged.profdata"
       echo "ac_add_options --with-pgo-jarlog=$PGO_DIR/en-US.log"
+      if [[ "${PGO_USE:-0}" == "1" ]]; then
+        if [[ "${LTO_CROSS_OK:-1}" == "1" ]]; then echo "ac_add_options --enable-profile-use=cross"; else echo "ac_add_options --enable-profile-use"; fi
+        echo "ac_add_options --with-pgo-profile-path=$PGO_DIR/merged.profdata"
+      fi
     fi
     if [[ "$GV_SCCACHE" == "1" ]]; then
       local sc
@@ -324,9 +338,31 @@ build_geckoview() {
   ./mach configure
   log "Build (expect several hours)"
   ./mach build
+  # Gradle re-runs machStagePackage before it packages the AAR, and that rewrites assets/omni.ja,
+  # so a prune done after the build alone is lost (run 5 shipped every hyphenation file). Stage
+  # once ourselves, prune, then tell Gradle not to stage again.
+  log "Stage the package"
+  ./mach gradle machStagePackage
   prune_omni
   log "Package the GeckoView AAR and Maven repo"
-  ./mach android archive-geckoview
+  ./mach android archive-geckoview -x machStagePackage
+  verify_pruned_aar
+}
+
+# Fail loudly if the pruned files came back, instead of shipping the wrong AAR.
+verify_pruned_aar() {
+  (( ${#PRUNE_OMNI[@]} )) || return 0
+  local aar left
+  aar=$(find "$SRC/obj-geckoview-arm64/gradle/maven" -name '*.aar' ! -name '*-sources*' 2>/dev/null | head -1)
+  [[ -n "$aar" ]] || return 0
+  left=$(unzip -p "$aar" assets/omni.ja > "$GV_WORKDIR/omni-check.ja" 2>/dev/null; \
+         unzip -l "$GV_WORKDIR/omni-check.ja" 2>/dev/null | grep -c 'hyphenation/hyph_' || true)
+  rm -f "$GV_WORKDIR/omni-check.ja"
+  if [[ "${left:-0}" -gt 2 ]]; then
+    warn "The AAR still holds ${left} hyphenation files, so the omni.ja prune did not reach it."
+  else
+    echo "omni.ja prune is in the AAR (hyphenation files left: ${left:-0})."
+  fi
 }
 
 collect_output() {
@@ -381,7 +417,7 @@ main() {
   validate_tuning
   ensure_matching_rust
   if [[ "$GV_SCCACHE" == "1" && "$GV_PGO" == "1" ]]; then
-    warn "sccache and PGO do not mix (Mozilla's own build config forbids it); turning PGO off."
+    warn "sccache and PGO do not mix (Mozilla's own build config forbids it); turning PGO off (the jarlog is still used)."
     GV_PGO=0
   fi
   fetch_pgo_profile
