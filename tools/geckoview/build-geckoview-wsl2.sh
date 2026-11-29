@@ -127,8 +127,12 @@ install_prereqs() {
 }
 
 fetch_source() {
-  log "Fetching Firefox ${GV_VERSION} source"
   cd "$GV_WORKDIR"
+  SRC="$GV_WORKDIR/firefox-${GV_VERSION}"
+  if [[ -f "$SRC/.extracted" ]]; then
+    echo "Source already unpacked in $SRC, skipping download"; return 0
+  fi
+  log "Fetching Firefox ${GV_VERSION} source"
   local tarball="firefox-${GV_VERSION}.source.tar.xz"
   local base="https://archive.mozilla.org/pub/firefox/releases/${GV_VERSION}"
   curl -fL --retry 5 -C - -o "$tarball" "$base/source/$tarball"
@@ -139,12 +143,12 @@ fetch_source() {
   actual=$(sha256sum "$tarball" | awk '{print $1}')
   [[ "$expected" == "$actual" ]] || die "Checksum mismatch for $tarball. Delete it and rerun."
   echo "checksum OK"
-  if [[ ! -f "firefox-${GV_VERSION}/.extracted" ]]; then
-    log "Extracting"
-    tar -xJf "$tarball"
-    touch "firefox-${GV_VERSION}/.extracted"
-  fi
-  SRC="$GV_WORKDIR/firefox-${GV_VERSION}"
+  log "Extracting"
+  tar -xJf "$tarball"
+  touch "$SRC/.extracted"
+  # The archive is no longer needed once unpacked; free the space for the build.
+  rm -f "$tarball" SHA256SUMS
+  echo "removed $tarball; free space: $(df -BG --output=avail "$GV_WORKDIR" | tail -1 | tr -d ' ')"
 }
 
 bootstrap_toolchains() {
