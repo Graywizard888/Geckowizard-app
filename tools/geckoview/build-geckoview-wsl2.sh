@@ -8,6 +8,8 @@
 #          GV_WORKDIR  where source and objdir live    (default ~/geckoview-build, must be on ext4)
 #          GV_OUT      where the Maven repo is copied  (default ~/geckoview-out)
 #          GV_LTO      thin | full | off               (default thin; full needs lots of RAM)
+#          GV_SCCACHE  1 | 0                           (default 0; CI sets 1. Mozilla says sccache and PGO
+#                                                       do not mix, so 1 forces GV_PGO=0)
 #          GV_PGO      1 | 0                           (default 1: use Mozilla's own PGO profile)
 #          GV_CXX_OPT  O2 | O3 | Os                    (default: Mozilla's -O2; O3 grows the engine)
 #          GV_RUST_OPT 2 | 3 | s                       (default: Mozilla's 2; codegen-units=1 is already set)
@@ -47,7 +49,8 @@ GV_RUST_OPT="${GV_RUST_OPT:-}"    # Rust opt-level: 2 | 3 | s               (emp
 GV_TUNE_CPU="${GV_TUNE_CPU:-}"    # scheduling-only tuning for C/C++, e.g. cortex-x3 (empty = off)
 GV_PGO="${GV_PGO:-1}"      # 1 = use Mozilla's published PGO profile for this release (needs LTO)
 GV_STAGE="${GV_STAGE:-all}"
-MIN_FREE_GB=70
+GV_SCCACHE="${GV_SCCACHE:-0}"     # 1 = use sccache (needed for resumable CI builds; turns PGO off)
+MIN_FREE_GB="${GV_MIN_FREE_GB:-70}"
 
 # ---- Trim list: comment a line out to keep that component -------------------------------
 TRIM_FLAGS=(
@@ -99,7 +102,9 @@ die()  { printf '\033[1;31mERROR: %s\033[0m\n' "$*" >&2; exit 1; }
 preflight() {
   log "Preflight"
   grep -qi microsoft /proc/version || warn "This does not look like WSL2."
-  case "$GV_WORKDIR" in /mnt/*) die "GV_WORKDIR is on the Windows drive. Use the Linux filesystem (e.g. ~/geckoview-build).";; esac
+  if grep -qi microsoft /proc/version; then
+    case "$GV_WORKDIR" in /mnt/[a-z]/*) die "GV_WORKDIR is on the Windows drive. Use the Linux filesystem (e.g. ~/geckoview-build).";; esac
+  fi
   mkdir -p "$GV_WORKDIR"
   local free_gb ram_gb swap_gb
   free_gb=$(df -BG --output=avail "$GV_WORKDIR" | tail -1 | tr -dc '0-9')
@@ -201,6 +206,14 @@ tune_supported() {
   warn "clang rejects -mtune=$GV_TUNE_CPU for arm64; skipping it."; return 1
 }
 
+find_sccache() {
+  local p
+  for p in "$HOME/.mozbuild/sccache/sccache" "$(command -v sccache || true)"; do
+    [[ -n "$p" && -x "$p" ]] && { echo "$p"; return 0; }
+  done
+  return 1
+}
+
 validate_tuning() {
   case "$GV_CXX_OPT" in ""|O2|O3|Os) ;; *) die "GV_CXX_OPT must be O2, O3 or Os." ;; esac
   case "$GV_RUST_OPT" in ""|2|3|s) ;; *) die "GV_RUST_OPT must be 2, 3 or s." ;; esac
@@ -226,6 +239,14 @@ write_mozconfig() {
       echo "ac_add_options --enable-profile-use=cross"
       echo "ac_add_options --with-pgo-profile-path=$PGO_DIR/merged.profdata"
       echo "ac_add_options --with-pgo-jarlog=$PGO_DIR/en-US.log"
+    fi
+    if [[ "$GV_SCCACHE" == "1" ]]; then
+      local sc
+      if sc=$(find_sccache); then
+        echo "ac_add_options --with-ccache=$sc"
+      else
+        warn "sccache not found; building without a compiler cache."
+      fi
     fi
     [[ -n "$GV_CXX_OPT" ]]  && echo "ac_add_options --enable-optimize=-${GV_CXX_OPT}"
     [[ -n "$GV_RUST_OPT" ]] && echo "export RUSTC_OPT_LEVEL=${GV_RUST_OPT}"
@@ -321,8 +342,12 @@ main() {
   fi
   SRC="$GV_WORKDIR/firefox-${GV_VERSION}"
   [[ -d "$SRC" ]] || die "Source not found at $SRC. Run without GV_STAGE=build first."
-  fetch_pgo_profile
   validate_tuning
+  if [[ "$GV_SCCACHE" == "1" && "$GV_PGO" == "1" ]]; then
+    warn "sccache and PGO do not mix (Mozilla's own build config forbids it); turning PGO off."
+    GV_PGO=0
+  fi
+  fetch_pgo_profile
   write_mozconfig
   build_geckoview
   collect_output
